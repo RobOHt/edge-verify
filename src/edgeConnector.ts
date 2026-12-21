@@ -1048,7 +1048,7 @@ function simulateConnectorAttempt(
     };
   }
 
-  // 3. Allowlist + optional CIDR-fallback DNS (connector.go:322-336)
+  // 3. Allowlist + optional CIDR-fallback DNS (connector.go:361-378)
   const decision = resolveTarget(
     rules,
     parsedTarget.host,
@@ -1496,67 +1496,75 @@ export const DEFAULT_SCENARIO_REQUESTS: SimRequest[] = [
 ];
 
 export const GO_PATCH_DIFFS = {
-  hubFailover: `--- a/internal/hub/hub.go (93e1056:277-289)
+  hubFailover: `--- a/internal/hub/hub.go (93e1056:311-324)
 +++ b/internal/hub/hub.go (patched)
-@@ -277,13 +277,20 @@
+@@ -309,21 +309,29 @@ func (h *Hub) handleClient(ctx context.Context, ep *endpoint, conn net.Conn) {
+ }
+ 
  // open opens a stream to target, trying each tunnel in turn until one
 -// carries it. A connector's refusal is final: every connector for a
 -// customer enforces the same allowlist.
-+// carries it. Policy and syntax refusals (denied, bad_request) are final;
-+// per-replica saturation (busy) and local dial errors (dial_failed) fail over
-+// to the next candidate tunnel.
++// carries it. Allowlist and malformed-request refusals are final because
++// every connector for a customer enforces the same allowlist; busy and
++// dial_failed are replica-local and fail over to the next candidate tunnel.
  func (h *Hub) open(ctx context.Context, target string) (*yamux.Stream, string, error) {
  \tvar lastErr error = ErrNoTunnel
  \tfor _, t := range h.candidates() {
  \t\tstream, err := h.request(ctx, t, target)
++\t\tif err == nil {
++\t\t\treturn stream, t.identity, nil
++\t\t}
  \t\tvar refused *RefusedError
 -\t\tif err == nil || errors.As(err, &refused) {
-+\t\tif err == nil || (errors.As(err, &refused) && isFinalRefusal(refused)) {
- \t\t\treturn stream, t.identity, err
+-\t\t\treturn stream, t.identity, err
++\t\tif errors.As(err, &refused) && isFinalRefusal(refused.Code) {
++\t\t\treturn nil, t.identity, err
  \t\t}
  \t\tlastErr = err
  \t}
  \treturn nil, "", lastErr
  }
 +
-+func isFinalRefusal(err *RefusedError) bool {
-+\treturn err.Code == protocol.ErrDenied || err.Code == protocol.ErrBadRequest
++func isFinalRefusal(code string) bool {
++\treturn code == protocol.ErrDenied || code == protocol.ErrBadRequest
 +}`,
-  connectorDialBudget: `--- a/internal/connector/connector.go (93e1056:322,352)
+  connectorDialBudget: `--- a/internal/connector/connector.go (93e1056:361,397-405)
 +++ b/internal/connector/connector.go (patched)
-@@ -319,21 +319,24 @@
+@@ -358,7 +358,14 @@ func (c *Connector) serve(ctx context.Context, stream *yamux.Stream) {
  \t\treturn
  \t}
  
 -\taddrs, err := c.allow.Resolve(ctx, host, uint16(port))
-+\tdctx, cancel := context.WithTimeout(ctx, c.cfg.Limits.DialTimeout)
-+\tdefer cancel()
++\tdctx := ctx
++\tvar cancel context.CancelFunc
++\tif c.cfg.Limits.DialTimeout > 0 {
++\t\tdctx, cancel = context.WithTimeout(ctx, c.cfg.Limits.DialTimeout)
++\t\tdefer cancel()
++\t}
++
 +\taddrs, err := c.allow.Resolve(dctx, host, uint16(port))
- \tif err != nil {
- \t\tif errors.Is(err, allowlist.ErrDenied) {
- \t\t\tlog.Warn("stream refused", "reason", protocol.ErrDenied)
- \t\t} else {
- \t\t\tlog.Warn("stream refused", "reason", protocol.ErrDenied, "error", err)
- \t\t}
+@@ -373,7 +380,7 @@ func (c *Connector) serve(ctx context.Context, stream *yamux.Stream) {
  \t\treply(stream, protocol.ErrDenied)
  \t\treturn
  \t}
 -\ttarget, err := c.dial(ctx, addrs)
 +\ttarget, err := c.dial(dctx, addrs)
- \tif err != nil {
- \t\tlog.Warn("stream refused", "reason", protocol.ErrDialFailed, "error", err)
- \t\treply(stream, protocol.ErrDialFailed)
- \t\treturn
- \t}
-@@ -352,11 +355,10 @@
+@@ -395,11 +402,18 @@ func (c *Connector) serve(ctx context.Context, stream *yamux.Stream) {
+ }
+ 
  func (c *Connector) dial(ctx context.Context, addrs []string) (net.Conn, error) {
++\tif _, ok := ctx.Deadline(); !ok && c.cfg.Limits.DialTimeout > 0 {
++\t\tvar cancel context.CancelFunc
++\t\tctx, cancel = context.WithTimeout(ctx, c.cfg.Limits.DialTimeout)
++\t\tdefer cancel()
++\t}
  \tvar errs []error
  \tfor _, a := range addrs {
 -\t\tdctx, cancel := context.WithTimeout(ctx, c.cfg.Limits.DialTimeout)
 -\t\tconn, err := (&net.Dialer{}).DialContext(dctx, "tcp", a)
 -\t\tcancel()
-+\t\tif ctx.Err() != nil {
-+\t\t\terrs = append(errs, ctx.Err())
++\t\tif err := ctx.Err(); err != nil {
++\t\t\terrs = append(errs, err)
 +\t\t\tbreak
 +\t\t}
 +\t\tconn, err := (&net.Dialer{}).DialContext(ctx, "tcp", a)

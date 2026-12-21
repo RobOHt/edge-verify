@@ -62,7 +62,7 @@ const TESTED_SURFACES: readonly TestedSurface[] = [
 const AUDIT_FINDINGS: readonly AuditFinding[] = [
   {
     target: "Instalily/edge-connector",
-    location: "internal/hub/hub.go:277-289",
+    location: "internal/hub/hub.go:311-324",
     severity: "Bug Fix",
     badgeClass: "badge-err",
     finding:
@@ -72,7 +72,7 @@ const AUDIT_FINDINGS: readonly AuditFinding[] = [
   },
   {
     target: "Instalily/edge-connector",
-    location: "internal/connector/connector.go:322,352",
+    location: "internal/connector/connector.go:361,397-405",
     severity: "Bug Fix",
     badgeClass: "badge-err",
     finding:
@@ -82,13 +82,13 @@ const AUDIT_FINDINGS: readonly AuditFinding[] = [
   },
   {
     target: "Instalily/edge-connector",
-    location: "README.md:362",
+    location: "README.md:361-362",
     severity: "MVP Gap",
     badgeClass: "badge-warn",
     finding:
       "Documented MVP observability gap: connector and hub emit JSON structured logs to stdout only, with no Prometheus metrics endpoint yet.",
     evidence:
-      "Acknowledged directly in upstream README.md:362; Tab 01 renders a concrete Prometheus exposition preview covering active tunnels, failover recoveries, coarse refusals, and proxied byte counters.",
+      "Acknowledged directly in upstream README.md:361-362; Tab 01 renders a concrete Prometheus exposition preview covering active tunnels, failover recoveries, coarse refusals, and proxied byte counters.",
   },
   {
     target: "www.instalily.ai",
