@@ -1,0 +1,89 @@
+diff --git a/internal/connector/connector.go b/internal/connector/connector.go
+index 008eaa8..a178ef7 100644
+--- a/internal/connector/connector.go
++++ b/internal/connector/connector.go
+@@ -358,7 +358,14 @@ func (c *Connector) serve(ctx context.Context, stream *yamux.Stream) {
+ 		return
+ 	}
+ 
+-	addrs, err := c.allow.Resolve(ctx, host, uint16(port))
++	dctx := ctx
++	var cancel context.CancelFunc
++	if c.cfg.Limits.DialTimeout > 0 {
++		dctx, cancel = context.WithTimeout(ctx, c.cfg.Limits.DialTimeout)
++		defer cancel()
++	}
++
++	addrs, err := c.allow.Resolve(dctx, host, uint16(port))
+ 	if err != nil {
+ 		// The hub is told "denied" whatever the reason. A name that matches
+ 		// no hostname rule is allowed only if it resolves into a CIDR rule.
+@@ -373,7 +380,7 @@ func (c *Connector) serve(ctx context.Context, stream *yamux.Stream) {
+ 		reply(stream, protocol.ErrDenied)
+ 		return
+ 	}
+-	target, err := c.dial(ctx, addrs)
++	target, err := c.dial(dctx, addrs)
+ 	if err != nil {
+ 		log.Warn("stream refused", "reason", protocol.ErrDialFailed, "error", err)
+ 		reply(stream, protocol.ErrDialFailed)
+@@ -395,11 +402,18 @@ func (c *Connector) serve(ctx context.Context, stream *yamux.Stream) {
+ }
+ 
+ func (c *Connector) dial(ctx context.Context, addrs []string) (net.Conn, error) {
++	if _, ok := ctx.Deadline(); !ok && c.cfg.Limits.DialTimeout > 0 {
++		var cancel context.CancelFunc
++		ctx, cancel = context.WithTimeout(ctx, c.cfg.Limits.DialTimeout)
++		defer cancel()
++	}
+ 	var errs []error
+ 	for _, a := range addrs {
+-		dctx, cancel := context.WithTimeout(ctx, c.cfg.Limits.DialTimeout)
+-		conn, err := (&net.Dialer{}).DialContext(dctx, "tcp", a)
+-		cancel()
++		if err := ctx.Err(); err != nil {
++			errs = append(errs, err)
++			break
++		}
++		conn, err := (&net.Dialer{}).DialContext(ctx, "tcp", a)
+ 		if err == nil {
+ 			return conn, nil
+ 		}
+diff --git a/internal/hub/hub.go b/internal/hub/hub.go
+index cadd8b4..5b98d54 100644
+--- a/internal/hub/hub.go
++++ b/internal/hub/hub.go
+@@ -309,21 +309,29 @@ func (h *Hub) handleClient(ctx context.Context, ep *endpoint, conn net.Conn) {
+ }
+ 
+ // open opens a stream to target, trying each tunnel in turn until one
+-// carries it. A connector's refusal is final: every connector for a
+-// customer enforces the same allowlist.
++// carries it. Allowlist and malformed-request refusals are final because
++// every connector for a customer enforces the same allowlist; busy and
++// dial_failed are replica-local and fail over to the next candidate tunnel.
+ func (h *Hub) open(ctx context.Context, target string) (*yamux.Stream, string, error) {
+ 	var lastErr error = ErrNoTunnel
+ 	for _, t := range h.candidates() {
+ 		stream, err := h.request(ctx, t, target)
++		if err == nil {
++			return stream, t.identity, nil
++		}
+ 		var refused *RefusedError
+-		if err == nil || errors.As(err, &refused) {
+-			return stream, t.identity, err
++		if errors.As(err, &refused) && isFinalRefusal(refused.Code) {
++			return nil, t.identity, err
+ 		}
+ 		lastErr = err
+ 	}
+ 	return nil, "", lastErr
+ }
+ 
++func isFinalRefusal(code string) bool {
++	return code == protocol.ErrDenied || code == protocol.ErrBadRequest
++}
++
+ func (h *Hub) request(ctx context.Context, t *tunnel, target string) (*yamux.Stream, error) {
+ 	stream, err := t.OpenStream()
+ 	if err != nil {

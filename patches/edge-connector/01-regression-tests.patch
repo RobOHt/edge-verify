@@ -1,0 +1,184 @@
+diff --git a/internal/connector/serve_test.go b/internal/connector/serve_test.go
+index 3682ad4..395dcf9 100644
+--- a/internal/connector/serve_test.go
++++ b/internal/connector/serve_test.go
+@@ -102,3 +102,83 @@ func TestRefusalDoesNotSayWhetherANameExists(t *testing.T) {
+ 			exists, missing, protocol.ErrDenied)
+ 	}
+ }
++
++type blockingResolver struct{}
++
++func (blockingResolver) LookupNetIP(ctx context.Context, _, _ string) ([]netip.Addr, error) {
++	<-ctx.Done()
++	return nil, ctx.Err()
++}
++
++// TestResolveRespectsDialTimeout checks that a hanging DNS lookup on a
++// CIDR-fallback allowlist rule is bounded by limits.dial_timeout instead of
++// pinning a stream slot until the connector shuts down.
++func TestResolveRespectsDialTimeout(t *testing.T) {
++	allow, err := allowlist.New(
++		[]allowlist.Entry{{CIDR: "10.20.0.0/16", Ports: []uint16{5432}}},
++		blockingResolver{},
++	)
++	if err != nil {
++		t.Fatal(err)
++	}
++	log := slog.New(slog.DiscardHandler)
++	cfg := &Config{}
++	cfg.Limits.DialTimeout = 120 * time.Millisecond
++	c := &Connector{cfg: cfg, log: log, allow: allow, streams: make(chan struct{}, 1)}
++
++	ln, err := net.Listen("tcp", "127.0.0.1:0")
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer ln.Close()
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	go func() {
++		conn, err := ln.Accept()
++		if err != nil {
++			return
++		}
++		sess, err := yamux.Client(conn, protocol.YamuxConfig(log))
++		if err != nil {
++			return
++		}
++		defer sess.Close()
++		for {
++			stream, err := sess.AcceptStream()
++			if err != nil {
++				return
++			}
++			go c.serve(ctx, stream)
++		}
++	}()
++	conn, err := net.Dial("tcp", ln.Addr().String())
++	if err != nil {
++		t.Fatal(err)
++	}
++	hub, err := yamux.Server(conn, protocol.YamuxConfig(log))
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer hub.Close()
++
++	stream, err := hub.OpenStream()
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer stream.Close()
++	stream.SetDeadline(time.Now().Add(800 * time.Millisecond))
++	start := time.Now()
++	if err := protocol.WriteFrame(stream, protocol.Request{Target: "slow.corp.local:5432"}); err != nil {
++		t.Fatal(err)
++	}
++	var resp protocol.Response
++	if err := protocol.ReadFrame(stream, &resp); err != nil {
++		t.Fatalf("hanging DNS lookup ignored limits.dial_timeout: %v", err)
++	}
++	if resp.OK || resp.Error != protocol.ErrDenied {
++		t.Fatalf("got %+v, want denied refusal", resp)
++	}
++	if elapsed := time.Since(start); elapsed > 600*time.Millisecond {
++		t.Fatalf("refusal took %s, want within dial_timeout budget", elapsed)
++	}
++}
+diff --git a/internal/e2e/failover_test.go b/internal/e2e/failover_test.go
+new file mode 100644
+index 0000000..ea7a421
+--- /dev/null
++++ b/internal/e2e/failover_test.go
+@@ -0,0 +1,90 @@
++package e2e
++
++import (
++	"context"
++	"fmt"
++	"io"
++	"net"
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++
++	"github.com/Instalily/edge-connector/internal/connector"
++)
++
++func startConnectorLimited(t *testing.T, ctx context.Context, dir, name, certDir string, hubAddr net.Addr, allow string, maxStreams int) {
++	t.Helper()
++	path := filepath.Join(dir, name+".yaml")
++	must(t, os.WriteFile(path, fmt.Appendf(nil, `
++hub:
++  address: %[1]s
++  connections: 1
++tls:
++  ca_file: %[2]s/ca.crt
++  cert_file: %[3]s/connector.crt
++  key_file: %[3]s/connector.key
++limits:
++  max_streams: %[5]d
++  dial_timeout: 2s
++allow:
++%[4]s`, hubAddr, dir, certDir, allow, maxStreams), 0o600))
++	cfg, err := connector.Load(path)
++	must(t, err)
++	c, err := connector.New(cfg, logger(t, name))
++	must(t, err)
++	go c.Run(ctx)
++}
++
++// TestHubFailoverOnBusyConnector checks that when one connector replica is at
++// limits.max_streams and refuses with ErrBusy, the hub fails over to another
++// healthy connector instead of dropping the client connection, while still
++// refusing targets rejected by the allowlist.
++func TestHubFailoverOnBusyConnector(t *testing.T) {
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++	dir := t.TempDir()
++	issuePKI(t, dir)
++
++	echo := echoServer(t)
++	_, echoPort, _ := net.SplitHostPort(echo)
++
++	h := startHub(t, ctx, dir, fmt.Sprintf(`
++  - {name: echo, listen: "127.0.0.1:0", target: "%[1]s"}
++  - {name: wrong-port, listen: "127.0.0.1:0", target: "127.0.0.1:%[2]d"}
++`, echo, mustPort(t, echoPort)+1))
++
++	allow := fmt.Sprintf(`
++  - {cidr: 127.0.0.1/32, ports: [%s]}
++`, echoPort)
++
++	// Start replica 1 with max_streams=1 and saturate its single slot.
++	startConnectorLimited(t, ctx, dir, "connector-busy", dir, h.TunnelAddr(), allow, 1)
++	waitFor(t, func() bool { return h.Tunnels() == 1 })
++
++	held, err := net.Dial("tcp", h.EndpointAddr("echo").String())
++	must(t, err)
++	defer held.Close()
++	held.SetDeadline(time.Now().Add(15 * time.Second))
++	_, err = held.Write([]byte("hold"))
++	must(t, err)
++	buf := make([]byte, 4)
++	_, err = io.ReadFull(held, buf)
++	must(t, err)
++
++	// Start replica 2 with spare capacity.
++	startConnectorLimited(t, ctx, dir, "connector-idle", dir, h.TunnelAddr(), allow, 4)
++	waitFor(t, func() bool { return h.Tunnels() == 2 })
++
++	// Round-robin starts on alternating tunnels, so half of these hit the
++	// saturated replica first and must fail over cleanly to replica 2.
++	for i := range 6 {
++		got := roundTrip(t, h.EndpointAddr("echo"), []byte("failover"))
++		if string(got) != "failover" {
++			t.Fatalf("attempt %d: got %q, want %q (hub stopped on busy replica instead of failing over)", i+1, got, "failover")
++		}
++	}
++
++	// Allowlist refusals remain final and still fail closed.
++	assertRefused(t, h.EndpointAddr("wrong-port"))
++}
