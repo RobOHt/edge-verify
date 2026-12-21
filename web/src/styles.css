@@ -229,6 +229,8 @@ textarea {
   margin: 0 auto;
   padding: 20px 20px 48px;
   flex: 1;
+  min-width: 0;
+  overflow-x: clip;
 }
 
 .page-intro {
@@ -278,10 +280,18 @@ textarea {
   align-items: start;
 }
 
+.grid-2 > *,
+.grid-3 > *,
+.grid-4 > *,
+.grid-sidebar > * {
+  min-width: 0;
+}
+
 .stack {
   display: flex;
   flex-direction: column;
   gap: 16px;
+  min-width: 0;
 }
 
 .row {
@@ -305,6 +315,8 @@ textarea {
   border-radius: var(--radius);
   padding: 16px;
   box-shadow: var(--shadow-sm);
+  min-width: 0;
+  max-width: 100%;
 }
 
 .card-subtle {
@@ -495,6 +507,7 @@ textarea {
 
 .table-wrap {
   width: 100%;
+  max-width: 100%;
   overflow-x: auto;
   border: 1px solid var(--border);
   border-radius: var(--radius-sm);
@@ -537,6 +550,7 @@ tr:last-child td {
   font-family: var(--font-mono);
   font-size: 12px;
   line-height: 1.5;
+  max-width: 100%;
   overflow-x: auto;
   white-space: pre;
 }
